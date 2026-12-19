@@ -9,7 +9,7 @@ const extensionRoot = document.querySelector('#extensions_settings2') ?? documen
 const filePicker = typeof window.showSaveFilePicker === 'function';
 const format = 'cardcaptor-silly-backup';
 const collectionFormat = 'cardcaptor-silly-collection';
-let remoteInbox='',serverSnapshot=false,serverScopes=false;
+let remoteInbox='',serverSnapshot=false,serverScopes=false,mobileReady=false,mobileTransfer=false;
 const maxCollectionSize = 256 * 1024 * 1024;
 
 async function request(path, data) {
@@ -471,6 +471,8 @@ async function writeBackupFile(handle, blob, filename, verify) {
 async function runBackup(rows, scope, destination, remove, status) {
     if(!rows.length)throw new Error('백업할 캐릭터를 선택해 주세요.');
     const asFile=destination==='file';
+    const toMobile=destination==='mobile';
+    if(toMobile&&remove)throw new Error('모바일 대기함에 보낼 때는 실리태번 원본을 보존합니다.');
     if(remove&&asFile&&!filePicker)
         throw new Error('이 브라우저에서 백업 후 삭제는 앱으로 보낼 때 사용할 수 있습니다.');
     const filename=(rows.length===1?rows[0].slice(0,-4):'CardcaptorSilly')+'-'+new Date().toISOString().replace(/[:.]/g,'-')+'.sillybackup.json';
@@ -493,6 +495,15 @@ async function runBackup(rows, scope, destination, remove, status) {
     for(const [index,avatar] of rows.entries()){
         status.textContent=`백업 중 ${index+1}/${rows.length} · ${avatar}`;
         try{
+            if(toMobile){
+                const character=getContext().characters.find(row=>row?.avatar===avatar);
+                const queuedItem=await (await request('plugins/cardcaptor-silly-inbox/mobile/enqueue',{
+                    avatar,name:character?.name||avatar.slice(0,-4),activeChat:character?.chat,scope,
+                })).json();
+                if(!queuedItem.queued)throw new Error('모바일 대기함에 저장하지 못했습니다.');
+                for(const note of queuedItem.warnings||[])warnings.push(avatar+' · '+note);
+                completed++;queued++;continue;
+            }
             if(!asFile&&serverSnapshot&&!remove&&(serverScopes||(scope.lorebooks&&scope.personas))){
                 const result=await enqueueOnServer(avatar,scope);
                 for(const note of result.warnings||[])warnings.push(avatar+' · '+note);
@@ -546,6 +557,16 @@ if (extensionRoot) {
                 <label class="cc-backup-check"><input type="checkbox" data-enable> 기능 활성화</label>
                 <label class="cc-backup-check" data-link-label hidden>카드캡쳐 실리 연결 코드 <input type="password" autocomplete="off" data-link-code></label>
                 <label data-inbox-label hidden>앱에 연결할 원격 받는 폴더 <input data-inbox-path readonly></label><small data-inbox-state></small>
+                <div data-mobile-settings hidden>
+                    <label>모바일 브리지 주소 <input readonly data-mobile-address></label>
+                    <label>모바일 페어링 토큰 <input readonly type="password" data-mobile-token autocomplete="off"></label>
+                    <div class="cc-backup-actions">
+                        <button type="button" class="menu_button cc-backup-button" data-mobile-pair>토큰 보기 / 발급</button>
+                        <button type="button" class="menu_button cc-backup-button" data-mobile-copy disabled>토큰 복사</button>
+                        <button type="button" class="menu_button cc-backup-button" data-mobile-rotate>토큰 재발급</button>
+                    </div>
+                    <small data-mobile-state role="status"></small>
+                </div>
                 <button type="button" class="menu_button cc-backup-button" data-open hidden>백업·복원 열기</button>
             </div>
         </div>
@@ -594,7 +615,7 @@ if (extensionRoot) {
                     <section class="cc-workspace-card" aria-labelledby="cc-destination">
                         <h4 id="cc-destination">저장 위치</h4>
                         <select data-destination aria-label="저장 위치">
-                            <option value="file">백업 파일</option><option value="app">카드캡쳐 실리로 보내기</option>
+                            <option value="file">백업 파일</option><option value="app">PC 카드캡쳐 실리로 보내기</option><option value="mobile" disabled>모바일 앱 대기함으로 보내기</option>
                         </select>
                         <label class="cc-backup-check"><input type="checkbox" data-remove> 백업 후 실리태번 원본 삭제</label>
                         <small data-hint></small>
@@ -606,6 +627,7 @@ if (extensionRoot) {
                 <h4>백업 파일 복원</h4>
                 <button type="button" class="menu_button cc-backup-button cc-primary" data-restore>백업 파일 선택</button>
                 <input type="file" accept=".json,application/json" data-file hidden>
+                <button type="button" class="menu_button cc-backup-button" data-mobile-restore hidden>모바일 복원 요청 가져오기</button>
             </section>
         </fieldset>
         <p role="status" data-status></p>
@@ -647,7 +669,7 @@ if (extensionRoot) {
         }
     };
     function show(avatar = selectedAvatar()) {
-        if (!settings.enabled || busy || polling) return;
+        if (!settings.enabled || busy) return;
         if (avatar) { selected.clear(); selected.add(avatar); }
         remove.checked = false;
         search.value = '';
@@ -668,25 +690,27 @@ if (extensionRoot) {
 
         const nativeDelete = document.getElementById('delete_button');
         const existing = document.getElementById('cc-backup-character-icon');
-        if (!settings.enabled || !nativeDelete || nativeDelete.hidden ||
-            getComputedStyle(nativeDelete).display === 'none') {
+        if (!settings.enabled || !nativeDelete) {
             existing?.remove();
             return;
         }
-        if (existing?.previousElementSibling === nativeDelete) return;
         const icon = existing || document.createElement('button');
         icon.id = 'cc-backup-character-icon';
         icon.type = 'button';
         icon.className = 'menu_button cc-backup-card-icon fa-solid fa-box-archive';
         icon.title = '이 캐릭터 백업';
         icon.setAttribute('aria-label', icon.title);
+        icon.hidden = nativeDelete.hidden || nativeDelete.style.display === 'none';
         icon.onclick = event => {
             event.preventDefault();
             event.stopPropagation();
             const avatar = selectedAvatar();
             if (avatar) show(avatar);
+            else show();
         };
-        nativeDelete.after(icon);
+        if (icon.previousElementSibling !== nativeDelete) {
+            nativeDelete.after(icon);
+        }
     }
 
     function syncSelection(){
@@ -696,10 +720,11 @@ if (extensionRoot) {
         find('[data-clear]').disabled=!selected.size;
         start.disabled=!selected.size;
         start.textContent=selected.size?`${selected.size}명 백업`:'백업 시작';
-        remove.disabled=!selected.size||(destination.value==='file'&&!filePicker);
+        remove.disabled=!selected.size||destination.value==='mobile'||(destination.value==='file'&&!filePicker);
         if(remove.disabled)remove.checked=false;
         find('[data-hint]').textContent = destination.value==='file'&&!filePicker?'이 브라우저에서 백업 후 삭제는 앱으로 보낼 때 사용할 수 있습니다.':
-            destination.value==='app'&&remoteInbox?'서버에 저장하고 카드캡쳐 실리에서 가져옵니다.':'';
+            destination.value==='mobile'?'모바일 앱의 채팅백업에서 가져올 수 있도록 대기함에 보냅니다.':
+            destination.value==='app'&&remoteInbox?'서버에 저장하고 PC 카드캡쳐 실리에서 가져옵니다.':'';
     }
     function renderList(){
         const query=search.value.trim().toLocaleLowerCase();
@@ -732,8 +757,11 @@ if (extensionRoot) {
         const localReady=isLocalPage()&&/^[a-f0-9]{48}$/.test(settings.linkCode||'');
         const appReady=localReady||Boolean(remoteInbox);
         destination.querySelector('[value=app]').disabled=!appReady;
-        if(!appReady)destination.value='file';
-        else if(!destination.dataset.changed)destination.value='app';
+        destination.querySelector('[value=mobile]').disabled=!mobileReady;
+        find('[data-mobile-restore]').hidden=!mobileReady;
+        if(destination.selectedOptions[0]?.disabled)destination.value='file';
+        if(appReady&&!destination.dataset.changed)destination.value='app';
+        panel.querySelector('[data-mobile-settings]').hidden=!settings.enabled;
         syncSelection();
     }
     enable.checked=settings.enabled===true;
@@ -766,11 +794,57 @@ if (extensionRoot) {
         remoteInbox=typeof data?.path==='string'?data.path:'';
         serverSnapshot=Boolean(remoteInbox&&data.serverSnapshot);
         serverScopes=Boolean(data?.backupScope);
+        mobileReady=data?.mobileProtocol===1&&data.mobileAvailable===true&&data.mobilePaired===true;
+        mobileTransfer=mobileReady&&data?.mobileTransfer===true;
+        const address=panel.querySelector('[data-mobile-address]');
+        address.value=Array.isArray(data?.mobileAddresses)?data.mobileAddresses.join(' / '):'';
+        for(const key of ['pair','rotate'])panel.querySelector('[data-mobile-'+key+']').disabled=data?.mobileAvailable!==true;
+        panel.querySelector('[data-mobile-state]').textContent=data?.mobileError||(mobileReady?'모바일 페어링 등록됨':
+            data?.mobileAvailable?'토큰을 발급한 뒤 앱에 넣어 주세요.':'모바일 연동에는 0.2.16 서버 플러그인이 필요합니다.');
         panel.querySelector('[data-inbox-state]').textContent=remoteInbox?('서버 연결됨 · 대기 '+(data.pending??'확인 불가')+'개'):(connectionError||'원격 플러그인에 연결하지 못했습니다.');
         panel.querySelector('[data-inbox-label]').hidden=!remoteInbox;
         panel.querySelector('[data-inbox-path]').value=remoteInbox;
         sync();
+        if(mobileTransfer)void receiveAutomatically();
     }
+    async function mobilePair(rotate){
+        if(rotate&&!window.confirm('토큰을 새로 발급할까요? 연결된 앱에 새 토큰을 넣어야 합니다.'))return;
+        const out=panel.querySelector('[data-mobile-state]');
+        try{
+            const data=await (await request('plugins/cardcaptor-silly-inbox/mobile/pair',{rotate})).json();
+            const input=panel.querySelector('[data-mobile-token]');
+            input.type='text';
+            input.value=data.token;
+            panel.querySelector('[data-mobile-copy]').disabled=false;
+            await detectInbox();
+        }catch(error){out.textContent=error.message;}
+    }
+    panel.querySelector('[data-mobile-pair]').onclick=()=>void mobilePair(false);
+    panel.querySelector('[data-mobile-rotate]').onclick=()=>void mobilePair(true);
+    panel.querySelector('[data-mobile-copy]').onclick=async()=>{
+        const input=panel.querySelector('[data-mobile-token]');
+        try{await navigator.clipboard.writeText(input.value);}
+        catch{input.focus();input.select();}
+    };
+    find('[data-mobile-restore]').onclick=()=>run(async()=>{
+        const endpoint='plugins/cardcaptor-silly-inbox/mobile/';
+        const {ids}=await (await request(endpoint+'restore-list',{})).json();
+        if(!ids.length){status.textContent='대기 중인 모바일 복원 요청이 없습니다.';return;}
+        let done=0;
+        for(const id of ids){
+            const {bundle}=await (await request(endpoint+'restore-read',{id})).json();
+            validateBundle(bundle);
+            if(!window.confirm(String(bundle.name)+' 카드와 채팅 '+bundle.chats.length+'개를 새 캐릭터로 복원할까요?'))break;
+            const {claim}=await (await request(endpoint+'restore-claim',{id})).json();
+            try{await restoreBundle(bundle,status,{ask:false});}
+            catch(error){throw new Error(error.message+' 복원 요청 원본은 서버에 남겨 두었습니다.');}
+            try{await request(endpoint+'restore-ack',{id,claim});}
+            catch{throw new Error('복원은 완료했지만 요청을 처리 완료로 표시하지 못했습니다. 다시 복원하기 전에 캐릭터 목록을 확인해 주세요.');}
+            done++;
+        }
+        if(done)status.textContent='모바일 백업 '+done+'건 복원 완료';
+        list();
+    });
     const setScope=all=>{for(const check of checks)check.checked=all;syncSelection();};
     for(const check of checks)check.onchange=syncSelection;
     find('[data-card-only]').onclick=()=>setScope(false);
@@ -784,37 +858,71 @@ if (extensionRoot) {
         await runBackup([...selected],scope(),destination.value,remove.checked,status);
         list();
     });
+    async function applyIncomingTransfer(kind,payload){
+        let ok=false,message='';
+        try{
+            if(kind==='lore'){
+                if(typeof payload?.name!=='string'||!payload.raw?.entries)throw new Error('로어북 데이터가 올바르지 않습니다.');
+                const name=await importLorebook(payload);
+                status.textContent='로어북 가져오기 완료 · '+name;
+                message=status.textContent;
+            }else if(kind==='card'||kind==='backup'){
+                await restore(new Blob([JSON.stringify(payload)]),status,false);
+                message=status.textContent;
+            }else throw new Error('지원하지 않는 전송 항목입니다.');
+            ok=true;
+            list();
+        }catch(error){message=String(error.message||error).slice(0,300);status.textContent=message;}
+        return {ok,message};
+    }
     async function receiveAutomatically(){
-        if(polling||busy||!settings.enabled||!isLocalPage()||!settings.linkCode)return;
+        const canDesktop=isLocalPage()&&Boolean(settings.linkCode);
+        const canMobile=mobileTransfer;
+        if(polling||busy||!settings.enabled||(!canDesktop&&!canMobile))return;
         polling=true;
         enable.disabled=true;
+        let receivedMore=false;
         try{
-            const response=await localLink('poll');
-            if(response.status===204)return;
-            const {receipt,kind,payload}=await response.json();
-            if(!/^[a-f0-9-]{36}$/i.test(receipt))throw new Error('전송 확인 번호가 올바르지 않습니다.');
-            let ok=false,message='';
-            try{
-                if(kind==='lore'){
-                    if(typeof payload?.name!=='string'||!payload.raw?.entries)throw new Error('로어북 데이터가 올바르지 않습니다.');
-                    const name=await importLorebook(payload);
-                    status.textContent='로어북 가져오기 완료 · '+name;
-                }else if(kind==='card'||kind==='backup'){
-                    await restore(new Blob([JSON.stringify(payload)]),status,false);
-                }else throw new Error('지원하지 않는 전송 항목입니다.');
-                ok=true;
-                list();
-            }catch(error){message=String(error.message||error).slice(0,300);status.textContent=message;}
-            await localLink('sent/'+receipt,JSON.stringify({ok,message}));
-        }catch{
-            // The desktop app can be closed between polls.
+            if(canDesktop){
+                try{
+                    const response=await localLink('poll');
+                    if(response.status!==204){
+                        const {receipt,kind,payload}=await response.json();
+                        if(!/^[a-f0-9-]{36}$/i.test(receipt))throw new Error('전송 확인 번호가 올바르지 않습니다.');
+                        const {ok,message}=await applyIncomingTransfer(kind,payload);
+                        await localLink('sent/'+receipt,JSON.stringify({ok,message}));
+                        if(ok)receivedMore=true;
+                    }
+                }catch{
+                    // The desktop app can be closed between polls.
+                }
+            }
+            if(canMobile&&!receivedMore){
+                try{
+                    const data=await (await request('plugins/cardcaptor-silly-inbox/mobile/poll',{})).json();
+                    if(!data?.empty&&data?.receipt){
+                        if(!/^[a-f0-9-]{36}$/i.test(data.receipt))throw new Error('전송 확인 번호가 올바르지 않습니다.');
+                        const {ok,message}=await applyIncomingTransfer(data.kind,data.payload);
+                        await request('plugins/cardcaptor-silly-inbox/mobile/sent',{receipt:data.receipt,id:data.id,ok,message});
+                        if(globalThis.toastr){
+                            if(ok)globalThis.toastr.success(message||'모바일에서 항목을 받았습니다.');
+                            else globalThis.toastr.error(message||'모바일 전송을 받지 못했습니다.');
+                        }
+                        if(ok)receivedMore=true;
+                    }
+                }catch{
+                    // Ignore transient server poll errors.
+                }
+            }
         }finally{
             polling=false;
             if(!busy)enable.disabled=false;
+            if(receivedMore)setTimeout(()=>void receiveAutomatically(),300);
         }
     }
     setInterval(()=>void receiveAutomatically(),3500);
     window.addEventListener('focus',()=>void receiveAutomatically());
+    document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')void receiveAutomatically();});
     find('[data-restore]').onclick = () => input.click();
     input.onchange = () => {
         const file = input.files[0];
@@ -832,6 +940,9 @@ if (extensionRoot) {
         });
     });
     observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+    for (const evt of ['app_ready', 'chat_id_changed', 'character_edited', 'characterSelected', 'CHARACTER_EDITED', 'CHAT_CHANGED']) {
+        context.eventSource?.on?.(evt, () => syncEntryPoints());
+    }
     sync();
     void detectInbox();
 }
